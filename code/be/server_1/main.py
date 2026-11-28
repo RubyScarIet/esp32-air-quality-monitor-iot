@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from datetime import datetime
 from typing import Dict, Any
 import httpx
@@ -19,7 +20,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-SERVER_2_AI_WEBHOOK_URL = "http://localhost:8002/api/v1/ai/evaluate-realtime"
+SERVER_2_AI_WEBHOOK_URL = os.getenv(
+    "SERVER_2_AI_WEBHOOK_URL",
+    "https://server-2-tai8.onrender.com/api/v1/ai/evaluate-realtime",
+).strip()
 
 REALTIME_STATE_CACHE: Dict[str, Any] = {
     "last_raw_id": 0,
@@ -28,7 +32,7 @@ REALTIME_STATE_CACHE: Dict[str, Any] = {
 }
 
 async def auto_realtime_etl_loop():
-    async with httpx.AsyncClient(timeout=3.0) as client:
+    async with httpx.AsyncClient(timeout=8.0) as client:
         while True:
             try:
                 sync_res = await asyncio.to_thread(run_incremental_etl_sync, 500)
@@ -48,8 +52,8 @@ async def auto_realtime_etl_loop():
                     # Chủ động đẩy (Push) chỉ số vừa clean sang Server 2 để AI đánh giá & điều khiển quạt ngay
                     try:
                         await client.post(SERVER_2_AI_WEBHOOK_URL, json={"clean_sensor": latest_clean})
-                    except Exception:
-                        pass  # Server 2 có thể chưa bật hoặc đang khởi động
+                    except Exception as webhook_err:
+                        print(f"[Auto-ETL Webhook Warning]: {webhook_err}")
             except Exception as e:
                 print(f"[Auto-ETL Warning]: {e}")
 

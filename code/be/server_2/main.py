@@ -1,4 +1,5 @@
 import hashlib
+import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List, Deque
@@ -32,9 +33,11 @@ app.add_middleware(
 
 ai_engine = PersonalizedAirAIEngine()
 
-# 1. Bộ đệm In-Memory Cache giúp truy xuất < 1ms
+# 1. Bộ đệm In-Memory Cache giúp truy xuất < 1ms (tự làm mới từ DB mỗi 5s nếu webhook chưa đẩy)
 USER_PROFILES_CACHE: Dict[str, Dict[str, Any]] = {}
 LATEST_CLEAN_SENSOR_CACHE: Optional[Dict[str, Any]] = None
+LATEST_CLEAN_SENSOR_FETCHED_AT: float = 0.0
+SENSOR_CACHE_TTL_SECONDS: float = 5.0
 UNFILTERED_HISTORY_BUFFER: Deque[Dict[str, Any]] = deque(maxlen=240)
 
 # 2. Trạng thái Bộ điều khiển Quạt ESP32 & Phiên bật quạt hiện tại
@@ -46,6 +49,7 @@ ESP32_FAN_CONTROLLER_STATE: Dict[str, Any] = {
     "active_log_id": None,
     "active_fan_started_at": None,
     "last_ai_evaluation": None,
+    "last_evaluated_raw_sensor_id": None,
     "updated_at": None,
 }
 
@@ -134,8 +138,12 @@ def get_cached_user_profile(user_id: str, force_refresh: bool = False) -> Dict[s
 
 
 def get_cached_latest_clean_sensor(force_db: bool = False) -> Dict[str, Any]:
-    global LATEST_CLEAN_SENSOR_CACHE
-    if not force_db and LATEST_CLEAN_SENSOR_CACHE is not None:
+    global LATEST_CLEAN_SENSOR_CACHE, LATEST_CLEAN_SENSOR_FETCHED_AT
+    cache_fresh = (
+        LATEST_CLEAN_SENSOR_CACHE is not None
+        and (time.monotonic() - LATEST_CLEAN_SENSOR_FETCHED_AT) < SENSOR_CACHE_TTL_SECONDS
+    )
+    if not force_db and cache_fresh:
         return LATEST_CLEAN_SENSOR_CACHE
 
     engine = get_clean_engine()
@@ -151,6 +159,7 @@ def get_cached_latest_clean_sensor(force_db: bool = False) -> Dict[str, Any]:
         if hasattr(v, "isoformat"):
             row_dict[k] = v.isoformat()
     LATEST_CLEAN_SENSOR_CACHE = row_dict
+    LATEST_CLEAN_SENSOR_FETCHED_AT = time.monotonic()
     return LATEST_CLEAN_SENSOR_CACHE
 
 
@@ -227,6 +236,9 @@ def update_hysteresis_fan_state(ai_eval: Dict[str, Any], clean_sensor: Dict[str,
     prev_cmd = ESP32_FAN_CONTROLLER_STATE["fan_command"]
     risk_score = ai_eval["personalized_risk_score_0_100"]
     ai_rec = ai_eval["ai_fan_recommend"]
+    cur_raw_id = clean_sensor.get("raw_sensor_id")
+    prev_raw_id = ESP32_FAN_CONTROLLER_STATE.get("last_evaluated_raw_sensor_id")
+    is_new_sample = cur_raw_id is None or cur_raw_id != prev_raw_id
 
     if not ESP32_FAN_CONTROLLER_STATE["is_filtering_locked"]:
         if ai_rec == "ON" or risk_score >= 68.0:
@@ -237,7 +249,8 @@ def update_hysteresis_fan_state(ai_eval: Dict[str, Any], clean_sensor: Dict[str,
             ESP32_FAN_CONTROLLER_STATE["fan_command"] = "OFF"
     else:
         if risk_score <= 58.0 and ai_rec == "OFF":
-            ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] += 1
+            if is_new_sample:
+                ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] += 1
             if ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] >= 2:
                 ESP32_FAN_CONTROLLER_STATE["fan_command"] = "OFF"
                 ESP32_FAN_CONTROLLER_STATE["is_filtering_locked"] = False
@@ -255,10 +268,11 @@ def update_hysteresis_fan_state(ai_eval: Dict[str, Any], clean_sensor: Dict[str,
         _record_fan_turn_off(clean_sensor)
 
     if new_cmd == "OFF":
-        if not UNFILTERED_HISTORY_BUFFER or UNFILTERED_HISTORY_BUFFER[-1].get("raw_sensor_id") != clean_sensor.get("raw_sensor_id"):
+        if not UNFILTERED_HISTORY_BUFFER or UNFILTERED_HISTORY_BUFFER[-1].get("raw_sensor_id") != cur_raw_id:
             UNFILTERED_HISTORY_BUFFER.append(clean_sensor)
 
     ESP32_FAN_CONTROLLER_STATE["last_ai_evaluation"] = ai_eval
+    ESP32_FAN_CONTROLLER_STATE["last_evaluated_raw_sensor_id"] = cur_raw_id
     ESP32_FAN_CONTROLLER_STATE["updated_at"] = datetime.now(VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
     return ESP32_FAN_CONTROLLER_STATE
 
@@ -443,8 +457,9 @@ def get_clean_sensor_details_feed(
                 r[k] = v.isoformat()
 
     latest_clean = records[0]
-    global LATEST_CLEAN_SENSOR_CACHE
+    global LATEST_CLEAN_SENSOR_CACHE, LATEST_CLEAN_SENSOR_FETCHED_AT
     LATEST_CLEAN_SENSOR_CACHE = latest_clean
+    LATEST_CLEAN_SENSOR_FETCHED_AT = time.monotonic()
 
     # Đánh giá AI khớp 100% với bản ghi `latest_clean` đang hiển thị ở đầu bảng
     ai_eval = ai_engine.evaluate_user_and_environment(profile, latest_clean)
@@ -619,10 +634,11 @@ def get_full_personalized_dashboard(user_id: Optional[str] = Query(None, descrip
 
 @app.post("/api/v1/ai/evaluate-realtime")
 def receive_realtime_clean_from_server1(payload: Dict[str, Any]):
-    global LATEST_CLEAN_SENSOR_CACHE
+    global LATEST_CLEAN_SENSOR_CACHE, LATEST_CLEAN_SENSOR_FETCHED_AT
     clean_sensor = payload.get("clean_sensor")
     if clean_sensor:
         LATEST_CLEAN_SENSOR_CACHE = clean_sensor
+        LATEST_CLEAN_SENSOR_FETCHED_AT = time.monotonic()
     else:
         clean_sensor = get_cached_latest_clean_sensor(force_db=True)
 
@@ -640,15 +656,16 @@ def receive_realtime_clean_from_server1(payload: Dict[str, Any]):
 
 @app.get("/api/v1/esp32/command")
 def get_command_for_esp32(user_id: Optional[str] = Query(None, description="Mã người dùng cần bảo vệ")):
-    if user_id and user_id != ESP32_FAN_CONTROLLER_STATE["active_user_id"]:
-        ESP32_FAN_CONTROLLER_STATE["active_user_id"] = user_id
-        clean_sensor = get_cached_latest_clean_sensor()
-        user_profile = get_cached_user_profile(user_id)
-        ai_eval = ai_engine.evaluate_user_and_environment(user_profile, clean_sensor)
-        update_hysteresis_fan_state(ai_eval, clean_sensor)
+    clean_sensor = get_cached_latest_clean_sensor()
+    user_changed = bool(user_id and user_id != ESP32_FAN_CONTROLLER_STATE["active_user_id"])
+    sensor_changed = clean_sensor.get("raw_sensor_id") != ESP32_FAN_CONTROLLER_STATE.get("last_evaluated_raw_sensor_id")
 
-    if ESP32_FAN_CONTROLLER_STATE["last_ai_evaluation"] is None:
-        clean_sensor = get_cached_latest_clean_sensor()
+    if user_changed:
+        ESP32_FAN_CONTROLLER_STATE["active_user_id"] = user_id
+        ESP32_FAN_CONTROLLER_STATE["is_filtering_locked"] = False
+        ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] = 0
+
+    if user_changed or sensor_changed or ESP32_FAN_CONTROLLER_STATE["last_ai_evaluation"] is None:
         user_profile = get_cached_user_profile(ESP32_FAN_CONTROLLER_STATE["active_user_id"])
         ai_eval = ai_engine.evaluate_user_and_environment(user_profile, clean_sensor)
         update_hysteresis_fan_state(ai_eval, clean_sensor)
@@ -663,5 +680,6 @@ def get_command_for_esp32(user_id: Optional[str] = Query(None, description="Mã 
         "personalized_risk_score": ai_eval["personalized_risk_score_0_100"],
         "estimated_filter_minutes": ai_eval["estimated_filter_minutes"],
         "active_user_id": ESP32_FAN_CONTROLLER_STATE["active_user_id"],
+        "raw_sensor_id": clean_sensor.get("raw_sensor_id"),
         "reason": ai_eval["medical_warning_message"]
     }
