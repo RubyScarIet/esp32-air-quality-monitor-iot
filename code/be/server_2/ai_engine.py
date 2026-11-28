@@ -31,6 +31,74 @@ USER_DB_URL = _norm_url(os.getenv("USER_DATABASE_URL", CLEAN_DB_URL).strip())
 
 VN_TZ = timezone(timedelta(hours=7))
 
+# Mốc chuẩn y tế gốc mà 4 mô hình AI đã học từ tập 5.000 hồ sơ
+BASE_MODEL_PM25_MIN = 12.0
+BASE_MODEL_PM25_MAX = 55.0
+BASE_MODEL_GAS_MIN = 35.0
+BASE_MODEL_GAS_MAX = 140.0
+
+# Hiệu chuẩn ngưỡng an toàn cho nền không khí ô nhiễm nặng tại Hà Nội (có thể ghi đè qua biến môi trường):
+# - Người siêu yếu (mức độ 4) có ngưỡng sàn ~300 µg/m³ (PM2.5) và ~175 ppm (Gas),
+#   nên nền ô nhiễm Hà Nội (~100-240 µg/m³, 10-120 ppm) không kích hoạt quạt.
+# - Quạt chỉ bật khi có tác nhân bên ngoài tăng đột biến (khói/nhang >= 300 µg/m³ hoặc gas/cồn >= 210 ppm).
+DEMO_PM25_MIN_SAFE = float(os.getenv("DEMO_PM25_MIN_SAFE", "300.0"))
+DEMO_PM25_MAX_SAFE = float(os.getenv("DEMO_PM25_MAX_SAFE", "365.0"))
+DEMO_GAS_MIN_SAFE = float(os.getenv("DEMO_GAS_MIN_SAFE", "175.0"))
+DEMO_GAS_MAX_SAFE = float(os.getenv("DEMO_GAS_MAX_SAFE", "220.0"))
+
+
+def resolve_effective_thresholds(
+    stored_pm25: float,
+    stored_gas: float,
+) -> Dict[str, float]:
+    """
+    Ánh xạ đồng nhất ngưỡng lưu trong DB (chuẩn gốc 12..55 µg/m³, 35..140 ppm)
+    lên dải ngưỡng hiệu chuẩn Hà Nội, đồng thời trả về mốc tương đương trong
+    miền huấn luyện của mô hình AI để giữ đúng hành vi cá nhân hóa mà không bị OOD.
+    Hàm bất biến (idempotent) nếu hồ sơ đã lưu sẵn ngưỡng hiệu chuẩn mới.
+    """
+    raw_pm25 = float(stored_pm25)
+    raw_gas = float(stored_gas)
+
+    pm_span_base = BASE_MODEL_PM25_MAX - BASE_MODEL_PM25_MIN
+    pm_span_demo = max(DEMO_PM25_MAX_SAFE - DEMO_PM25_MIN_SAFE, 1.0)
+    if raw_pm25 <= 120.0:
+        t_pm = float(np.clip((raw_pm25 - BASE_MODEL_PM25_MIN) / pm_span_base, 0.0, 1.0))
+        eff_pm25 = round(DEMO_PM25_MIN_SAFE + t_pm * pm_span_demo, 1)
+    else:
+        eff_pm25 = round(max(raw_pm25, DEMO_PM25_MIN_SAFE), 1)
+        t_pm = float(np.clip((eff_pm25 - DEMO_PM25_MIN_SAFE) / pm_span_demo, 0.0, 1.0))
+    model_pm25 = round(BASE_MODEL_PM25_MIN + t_pm * pm_span_base, 1)
+
+    gas_span_base = BASE_MODEL_GAS_MAX - BASE_MODEL_GAS_MIN
+    gas_span_demo = max(DEMO_GAS_MAX_SAFE - DEMO_GAS_MIN_SAFE, 1.0)
+    if raw_gas <= 150.0:
+        t_gas = float(np.clip((raw_gas - BASE_MODEL_GAS_MIN) / gas_span_base, 0.0, 1.0))
+        eff_gas = round(DEMO_GAS_MIN_SAFE + t_gas * gas_span_demo, 1)
+    else:
+        eff_gas = round(max(raw_gas, DEMO_GAS_MIN_SAFE), 1)
+        t_gas = float(np.clip((eff_gas - DEMO_GAS_MIN_SAFE) / gas_span_demo, 0.0, 1.0))
+    model_gas = round(BASE_MODEL_GAS_MIN + t_gas * gas_span_base, 1)
+
+    return {
+        "effective_pm25": eff_pm25,
+        "effective_gas": eff_gas,
+        "model_pm25": model_pm25,
+        "model_gas": model_gas,
+    }
+
+
+def apply_calibrated_thresholds(user_profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Trả về bản sao hồ sơ người dùng với ngưỡng an toàn đã được hiệu chuẩn đồng bộ."""
+    prof = dict(user_profile)
+    resolved = resolve_effective_thresholds(
+        prof.get("nguong_pm25_an_toan_ugm3", BASE_MODEL_PM25_MIN),
+        prof.get("nguong_gas_an_toan_ppm", BASE_MODEL_GAS_MIN),
+    )
+    prof["nguong_pm25_an_toan_ugm3"] = resolved["effective_pm25"]
+    prof["nguong_gas_an_toan_ppm"] = resolved["effective_gas"]
+    return prof
+
 
 def get_clean_engine():
     return create_engine(CLEAN_DB_URL, pool_pre_ping=True, pool_size=2, max_overflow=3)
@@ -65,16 +133,17 @@ def calculate_personalized_safe_thresholds(
     if su_dung_binh_xit == 1:
         base_pm25 -= 2.5
 
-    safe_pm25 = round(float(np.clip(base_pm25, 12.0, 50.0)), 1)
+    raw_safe_pm25 = round(float(np.clip(base_pm25, BASE_MODEL_PM25_MIN, 50.0)), 1)
 
     base_gas = 140.0 - (muc_do_benh_1_4 * 18.0) - (do_nhay_cam_phe_quan_0_100 * 0.45)
     if su_dung_binh_xit == 1:
         base_gas -= 8.0
-    safe_gas = round(float(np.clip(base_gas, 35.0, 140.0)), 1)
+    raw_safe_gas = round(float(np.clip(base_gas, BASE_MODEL_GAS_MIN, BASE_MODEL_GAS_MAX)), 1)
 
+    resolved = resolve_effective_thresholds(raw_safe_pm25, raw_safe_gas)
     return {
-        "nguong_pm25_an_toan_ugm3": safe_pm25,
-        "nguong_gas_an_toan_ppm": safe_gas
+        "nguong_pm25_an_toan_ugm3": resolved["effective_pm25"],
+        "nguong_gas_an_toan_ppm": resolved["effective_gas"],
     }
 
 
@@ -124,8 +193,17 @@ class PersonalizedAirAIEngine:
         temp = float(clean_sensor["temp_clean_c"])
         hum = float(clean_sensor["humidity_clean_pct"])
 
-        safe_pm25 = float(user_profile["nguong_pm25_an_toan_ugm3"])
-        safe_gas = float(user_profile["nguong_gas_an_toan_ppm"])
+        resolved_thresh = resolve_effective_thresholds(
+            user_profile["nguong_pm25_an_toan_ugm3"],
+            user_profile["nguong_gas_an_toan_ppm"],
+        )
+        safe_pm25 = resolved_thresh["effective_pm25"]
+        safe_gas = resolved_thresh["effective_gas"]
+        model_safe_pm25 = resolved_thresh["model_pm25"]
+        model_safe_gas = resolved_thresh["model_gas"]
+
+        pm25_ratio = pm25 / (safe_pm25 + 1e-3)
+        gas_ratio = gas / (safe_gas + 1e-3)
 
         base_row = pd.DataFrame([{
             "tuoi": int(user_profile["tuoi"]),
@@ -137,14 +215,14 @@ class PersonalizedAirAIEngine:
             "do_nhay_cam_phe_quan_0_100": int(user_profile["do_nhay_cam_phe_quan_0_100"]),
             "su_dung_binh_xit_gian_phe_quan": int(user_profile["su_dung_binh_xit_gian_phe_quan"]),
             "so_dot_cap_trong_nam": int(user_profile["so_dot_cap_trong_nam"]),
-            "nguong_pm25_an_toan_ugm3": safe_pm25,
-            "nguong_gas_an_toan_ppm": safe_gas,
+            "nguong_pm25_an_toan_ugm3": model_safe_pm25,
+            "nguong_gas_an_toan_ppm": model_safe_gas,
             "nhiet_do_moi_truong_c": temp,
             "do_am_moi_truong_pct": hum,
-            "pm25_quy_doi_ugm3": pm25,
-            "gas_quy_doi_ppm": gas,
-            "pm25_exceed_ratio": pm25 / (safe_pm25 + 1e-3),
-            "gas_exceed_ratio": gas / (safe_gas + 1e-3),
+            "pm25_quy_doi_ugm3": round(pm25_ratio * model_safe_pm25, 2),
+            "gas_quy_doi_ppm": round(gas_ratio * model_safe_gas, 2),
+            "pm25_exceed_ratio": pm25_ratio,
+            "gas_exceed_ratio": gas_ratio,
         }])[BASE_FEATURES]
 
         pred_score = float(np.clip(self.score_regressor.predict(base_row)[0], 0.0, 100.0))
@@ -162,6 +240,16 @@ class PersonalizedAirAIEngine:
             fan_ai_decision = 0
         else:
             fan_ai_decision = int(self.fan_classifier.predict(meta_row)[0])
+
+        # Khóa an toàn theo ngưỡng đã hiệu chuẩn:
+        # 1) Chưa vượt cả ngưỡng PM2.5 lẫn Gas -> tuyệt đối không bật quạt và không lên cảnh báo ĐỎ.
+        # 2) Đã vượt ngưỡng đột biến do Gas (risk_level=2) -> đồng bộ điểm rủi ro hiển thị tương ứng mức ĐỎ.
+        if pm25 < safe_pm25 and gas < safe_gas:
+            fan_ai_decision = 0
+            risk_level = min(risk_level, 1)
+            personalized_risk_score = min(personalized_risk_score, 58.0)
+        elif risk_level == 2 and gas_ratio >= 1.0 and personalized_risk_score < 70.0:
+            personalized_risk_score = round(min(100.0, 70.0 + (gas_ratio - 1.0) * 35.0), 1)
 
         if fan_ai_decision == 1:
             raw_dur = float(self.duration_regressor.predict(meta_row)[0])
@@ -276,14 +364,20 @@ class PersonalizedAirAIEngine:
         cur_hum = round(float(current_clean_sensor["humidity_clean_pct"]), 1)
         cur_aqi = int(current_clean_sensor["aqi_vn"])
 
-        safe_pm25_user = float(user_profile["nguong_pm25_an_toan_ugm3"]) if user_profile else 25.0
+        if user_profile:
+            safe_pm25_user = resolve_effective_thresholds(
+                user_profile["nguong_pm25_an_toan_ugm3"],
+                user_profile["nguong_gas_an_toan_ppm"],
+            )["effective_pm25"]
+        else:
+            safe_pm25_user = DEMO_PM25_MIN_SAFE
 
         def _get_icon_and_status(pm25_val: float, aqi_val: int) -> Dict[str, str]:
-            if pm25_val >= safe_pm25_user * 1.25 or aqi_val > 150:
+            if pm25_val >= safe_pm25_user * 1.15:
                 return {"icon": "smoke-hazard", "status_short": "Nguy hại", "color": "#EF4444"}
-            elif pm25_val >= safe_pm25_user or aqi_val > 100:
+            elif pm25_val >= safe_pm25_user * 0.85:
                 return {"icon": "cloud-warning", "status_short": "Kém", "color": "#F59E0B"}
-            elif aqi_val > 50:
+            elif pm25_val >= safe_pm25_user * 0.55:
                 return {"icon": "cloud-normal", "status_short": "Trung bình", "color": "#3B82F6"}
             return {"icon": "sun-clean", "status_short": "Tốt", "color": "#10B981"}
 

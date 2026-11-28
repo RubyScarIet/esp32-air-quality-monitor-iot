@@ -13,6 +13,7 @@ from ai_engine import (
     get_user_engine,
     get_clean_engine,
     calculate_personalized_safe_thresholds,
+    apply_calibrated_thresholds,
     VN_TZ,
 )
 
@@ -126,7 +127,7 @@ def get_cached_user_profile(user_id: str, force_refresh: bool = False) -> Dict[s
     if df.empty:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy tài khoản hoặc hồ sơ bệnh nhân '{user_id}'")
 
-    profile = df.iloc[0].to_dict()
+    profile = apply_calibrated_thresholds(df.iloc[0].to_dict())
     profile.pop("password_hash", None)
     USER_PROFILES_CACHE[profile["user_id"]] = profile
     return profile
@@ -228,16 +229,16 @@ def update_hysteresis_fan_state(ai_eval: Dict[str, Any], clean_sensor: Dict[str,
     ai_rec = ai_eval["ai_fan_recommend"]
 
     if not ESP32_FAN_CONTROLLER_STATE["is_filtering_locked"]:
-        if ai_rec == "ON" or risk_score >= 62.0:
+        if ai_rec == "ON" or risk_score >= 68.0:
             ESP32_FAN_CONTROLLER_STATE["fan_command"] = "ON"
             ESP32_FAN_CONTROLLER_STATE["is_filtering_locked"] = True
             ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] = 0
         else:
             ESP32_FAN_CONTROLLER_STATE["fan_command"] = "OFF"
     else:
-        if risk_score <= 46.0 and ai_rec == "OFF":
+        if risk_score <= 58.0 and ai_rec == "OFF":
             ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] += 1
-            if ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] >= 3:
+            if ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] >= 2:
                 ESP32_FAN_CONTROLLER_STATE["fan_command"] = "OFF"
                 ESP32_FAN_CONTROLLER_STATE["is_filtering_locked"] = False
                 ESP32_FAN_CONTROLLER_STATE["safe_streak_count"] = 0
@@ -380,6 +381,7 @@ def login_user(req: UserLoginRequest):
         if not req.password or _hash_password(req.password) != stored_hash:
             raise HTTPException(status_code=401, detail="Mật khẩu không chính xác!")
 
+    user_row = apply_calibrated_thresholds(user_row)
     user_row.pop("password_hash", None)
     uid = user_row["user_id"]
     USER_PROFILES_CACHE[uid] = user_row

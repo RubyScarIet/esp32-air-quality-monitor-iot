@@ -110,26 +110,44 @@ def transform_and_clean_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
   )
 
   # 1. Khử nhiễu Spike độc lập bằng Rolling Median (k=3)
-  df["gas_med3"] = df.groupby("nguon_nhan")["gas_raw"].transform(
+  # Loại trừ lỗi rail (<=5 hoặc >=4090) trước khi tính trung vị để tránh xung 4095->0->4095 đầu độc med3
+  gas_valid_base = df.groupby("nguon_nhan")["gas_raw"].transform(
+      lambda s: s.where((s > 5) & (s < 4090)).ffill().bfill().fillna(s)
+  )
+  dust_valid_base = df.groupby("nguon_nhan")["dust_raw"].transform(
+      lambda s: s.where((s > 5) & (s < 4090)).ffill().bfill().fillna(s)
+  )
+  df["gas_med3"] = gas_valid_base.groupby(df["nguon_nhan"]).transform(
       lambda s: s.rolling(window=3, center=True, min_periods=1).median()
   )
-  df["dust_med3"] = df.groupby("nguon_nhan")["dust_raw"].transform(
+  df["dust_med3"] = dust_valid_base.groupby(df["nguon_nhan"]).transform(
       lambda s: s.rolling(window=3, center=True, min_periods=1).median()
   )
 
-  # Đánh giá độc lập cho từng loại cảm biến (lệch > 35% so với trung vị cục bộ)
-  gas_is_spike = (
-      (df["gas_raw"] - df["gas_med3"]).abs() / (df["gas_med3"] + 1e-5)
-  ) > 0.35
-  dust_is_spike = (
-      (df["dust_raw"] - df["dust_med3"]).abs() / (df["dust_med3"] + 1e-5)
-  ) > 0.35
+  is_last_in_group = df.groupby("nguon_nhan").cumcount(ascending=False) == 0
+  prev_gas = df.groupby("nguon_nhan")["gas_raw"].shift(1).fillna(df["gas_raw"])
+  prev_dust = df.groupby("nguon_nhan")["dust_raw"].shift(1).fillna(df["dust_raw"])
+
+  gas_rail_glitch = ((df["gas_raw"] <= 5) | (df["gas_raw"] >= 4090)) & (prev_gas < 1800)
+  dust_rail_glitch = ((df["dust_raw"] <= 5) | (df["dust_raw"] >= 4090)) & (prev_dust < 1800)
+
+  # Đánh giá độc lập cho từng loại cảm biến (lệch > 35% ở điểm giữa chuỗi hoặc lỗi rail ở điểm cuối)
+  gas_is_spike = np.where(
+      is_last_in_group,
+      gas_rail_glitch,
+      gas_rail_glitch | (((df["gas_raw"] - df["gas_med3"]).abs() / (df["gas_med3"] + 1e-5)) > 0.35),
+  )
+  dust_is_spike = np.where(
+      is_last_in_group,
+      dust_rail_glitch,
+      dust_rail_glitch | (((df["dust_raw"] - df["dust_med3"]).abs() / (df["dust_med3"] + 1e-5)) > 0.35),
+  )
 
   df["gas_despiked"] = np.where(gas_is_spike, df["gas_med3"], df["gas_raw"])
   df["dust_despiked"] = np.where(dust_is_spike, df["dust_med3"], df["dust_raw"])
   df["is_spike_cleaned"] = gas_is_spike | dust_is_spike
 
-  # 2. Làm mượt tín hiệu bằng EMA theo từng phiên
+  # 2. Làm mượt tín hiệu bằng EMA theo từng phiên (span=2 phản ứng nhanh với tác nhân đột biến 15-30s)
   df["temp_clean_c"] = (
       df.groupby("nguon_nhan")["nhiet_do"]
       .transform(lambda s: s.ewm(span=3, adjust=False).mean())
@@ -142,12 +160,12 @@ def transform_and_clean_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
   )
   df["gas_raw_clean"] = (
       df.groupby("nguon_nhan")["gas_despiked"]
-      .transform(lambda s: s.ewm(span=5, adjust=False).mean())
+      .transform(lambda s: s.ewm(span=2, adjust=False).mean())
       .round(1)
   )
   df["dust_raw_clean"] = (
       df.groupby("nguon_nhan")["dust_despiked"]
-      .transform(lambda s: s.ewm(span=5, adjust=False).mean())
+      .transform(lambda s: s.ewm(span=2, adjust=False).mean())
       .round(1)
   )
 
